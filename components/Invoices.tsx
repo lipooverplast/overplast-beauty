@@ -736,12 +736,14 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
   };
 
   const handleReturnInvoice = (invoice: Invoice) => {
+    if (role?.toLowerCase() !== 'admin') return;
     if (invoice.status === 'Returned') return;
     setInvoiceToReturn(invoice);
     setShowReturnConfirm(true);
   };
 
   const confirmReturnInvoice = async () => {
+    if (role?.toLowerCase() !== 'admin') return;
     if (!invoiceToReturn) return;
 
     setIsReturning(true);
@@ -1093,7 +1095,7 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
                     </td>
                     <td className="px-6 py-5 text-right">
                       <div className="flex items-center justify-end gap-2">
-                        {inv.status !== 'Returned' && (
+                        {role?.toLowerCase() === 'admin' && inv.status !== 'Returned' && (
                           <button 
                             onClick={(e) => { e.stopPropagation(); handleReturnInvoice(inv); }}
                             className="p-2.5 bg-orange-50 border border-orange-100 rounded-xl text-orange-600 hover:bg-orange-600 hover:text-white transition-all shadow-sm"
@@ -1557,7 +1559,7 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
                     <Pencil size={14} className="sm:w-4 sm:h-4" /> <span className="hidden xs:inline">Edit</span>
                   </button>
                 )}
-                {viewingInvoice.status !== 'Returned' && (
+                {role?.toLowerCase() === 'admin' && viewingInvoice.status !== 'Returned' && (
                   <button 
                     onClick={() => handleReturnInvoice(viewingInvoice)}
                     disabled={isReturning}
@@ -1799,7 +1801,7 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
         </div>
       )}
       {/* Return Confirmation Modal */}
-      {showReturnConfirm && invoiceToReturn && (
+      {role?.toLowerCase() === 'admin' && showReturnConfirm && invoiceToReturn && (
         <div className="fixed inset-0 z-[300] flex items-center justify-center bg-black/90 backdrop-blur-md p-4">
           <div className="bg-white w-full max-w-md rounded-[3rem] shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
             <div className="p-10 text-center">

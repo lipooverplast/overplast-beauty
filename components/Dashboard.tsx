@@ -27,7 +27,7 @@ import {
   Calendar,
   BarChart3
 } from 'lucide-react';
-import { Product, Invoice, UserRole, ViewType } from '../types';
+import { Product, Invoice, UserRole, ViewType, StockTransaction } from '../types';
 import { db } from '../db';
 import { geminiService } from '../geminiService';
 import { APP_LOGO_URL, APP_NAME } from '../constants';
@@ -48,18 +48,36 @@ interface DashboardProps {
   products: Product[];
   invoices: Invoice[];
   clients: any[];
+  transactions?: StockTransaction[];
   role: UserRole;
   userId: string;
   onNavigate: (view: ViewType) => void;
 }
 
-const Dashboard: React.FC<DashboardProps> = ({ products, invoices, role, userId, onNavigate }) => {
-  const [aiInsights, setAiInsights] = useState<string>("Reviewing Overplast Beauty metrics...");
-  const [loadingInsights, setLoadingInsights] = useState(true);
-  const [lastInsightUpdate, setLastInsightUpdate] = useState<number>(0);
-  const [monthlyIn, setMonthlyIn] = useState(0);
-  const [monthlyOut, setMonthlyOut] = useState(0);
-  const [greeting, setGreeting] = useState('');
+const Dashboard: React.FC<DashboardProps> = ({ products, invoices, transactions: propTransactions, role, userId, onNavigate }) => {
+  const insightCacheKey = `overplast_ai_insights_${role}`;
+  const [aiInsights, setAiInsights] = useState<string>(() => {
+    try {
+      const cached = sessionStorage.getItem(insightCacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed?.text) return parsed.text;
+      }
+    } catch {}
+    return "Reviewing Overplast Beauty metrics...";
+  });
+  const [loadingInsights, setLoadingInsights] = useState(false);
+  const [lastInsightUpdate, setLastInsightUpdate] = useState<number>(() => {
+    try {
+      const cached = sessionStorage.getItem(insightCacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed?.ts) return Number(parsed.ts) || 0;
+      }
+    } catch {}
+    return 0;
+  });
+  const [greeting] = useState('Welcome');
 
   // Analytics State
   const [chartYear, setChartYear] = useState<number>(new Date().getFullYear());
@@ -74,7 +92,7 @@ const Dashboard: React.FC<DashboardProps> = ({ products, invoices, role, userId,
     setChartMonth(`${selectedYearPart}-${selectedMonthPart}`);
   }, [selectedMonthPart, selectedYearPart]);
 
-  const [transactions, setTransactions] = useState<any[]>([]);
+  const [fetchedTransactions, setFetchedTransactions] = useState<StockTransaction[]>([]);
   const [flowPeriod, setFlowPeriod] = useState<'year' | 'month'>('year');
   const [flowViewType, setFlowViewType] = useState<'chart' | 'list'>('chart');
 
@@ -96,6 +114,9 @@ const Dashboard: React.FC<DashboardProps> = ({ products, invoices, role, userId,
       const insight = await geminiService.analyzeInventory(products);
       setAiInsights(insight);
       setLastInsightUpdate(now);
+      try {
+        sessionStorage.setItem(insightCacheKey, JSON.stringify({ text: insight, ts: now }));
+      } catch {}
     } catch (e) {
       setAiInsights("AI Advisor is currently resting. Check back later.");
     } finally {
@@ -104,164 +125,210 @@ const Dashboard: React.FC<DashboardProps> = ({ products, invoices, role, userId,
   };
 
   useEffect(() => {
-    setGreeting('Welcome');
     if (products.length > 0) fetchInsights();
     else setLoadingInsights(false);
-  }, [role]); // Only re-fetch if role changes (Admin vs Staff)
+  }, [role]);
 
   useEffect(() => {
+    // Only fetch from DB if parent did not supply transactions
+    if (propTransactions !== undefined) return;
+    let cancelled = false;
     const fetchTransactions = async () => {
       const txs = await db.getStockTransactions(role === 'Admin' ? undefined : userId);
-      const currentMonth = new Date().toISOString().slice(0, 7);
-      
-      // For Admin, show global flow; for Staff, show personal flow
-      const filteredTxs = (role === 'Admin') ? txs : txs.filter(t => t.createdBy === userId);
-      setTransactions(filteredTxs);
-      
-      const inUnits = filteredTxs.filter(t => (t.type === 'IN' || t.type === 'RETURN') && t.date.startsWith(currentMonth)).reduce((sum, t) => sum + t.quantity, 0);
-      const outUnits = filteredTxs.filter(t => t.type === 'OUT' && t.date.startsWith(currentMonth)).reduce((sum, t) => sum + t.quantity, 0);
-      setMonthlyIn(inUnits);
-      setMonthlyOut(outUnits);
+      if (!cancelled) setFetchedTransactions(txs);
     };
     fetchTransactions();
-  }, [products, invoices, userId, role]);
+    return () => { cancelled = true; };
+  }, [propTransactions, userId, role]);
+
+  const transactions = useMemo(() => {
+    const base = propTransactions !== undefined ? propTransactions : fetchedTransactions;
+    return role === 'Admin' ? base : base.filter(t => t.createdBy === userId);
+  }, [propTransactions, fetchedTransactions, role, userId]);
+
+  const { monthlyIn, monthlyOut } = useMemo(() => {
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    let inUnits = 0;
+    let outUnits = 0;
+    for (const t of transactions) {
+      if (t.date && t.date.startsWith(currentMonth)) {
+        if (t.type === 'IN' || t.type === 'RETURN') inUnits += t.quantity || 0;
+        else if (t.type === 'OUT') outUnits += t.quantity || 0;
+      }
+    }
+    return { monthlyIn: inUnits, monthlyOut: outUnits };
+  }, [transactions]);
+
+  const productMap = useMemo(() => {
+    const map = new Map<string, Product>();
+    for (const p of products) map.set(p.id, p);
+    return map;
+  }, [products]);
 
   // For Admin, summary stats reflect ALL products. For Staff, only their own.
-  const displayProducts = role === 'Admin' ? products : products.filter(p => p.createdBy === userId);
-  const staffProducts = displayProducts; // Legacy name used in some places
+  const displayProducts = useMemo(
+    () => (role === 'Admin' ? products : products.filter(p => p.createdBy === userId)),
+    [products, role, userId]
+  );
+  const staffProducts = displayProducts;
 
-  const validInvoices = invoices.filter(inv => inv.status !== 'Returned');
-  const totalRevenue = validInvoices.reduce((sum, inv) => sum + ((inv.subtotal || 0) - (inv.discountTotal || 0) + (inv.taxTotal || 0)), 0);
-  const netSales = validInvoices.reduce((sum, inv) => sum + ((inv.subtotal || 0) - (inv.discountTotal || 0)), 0);
-  const totalCost = validInvoices.reduce((sum, inv) => {
-    return sum + (inv.items || []).reduce((itemSum, item) => {
-      const product = products.find(p => p.id === item.productId);
-      const purchasePrice = product?.purchasePrice || 0;
-      return itemSum + (purchasePrice * item.quantity);
-    }, 0);
-  }, 0);
-  const estimatedProfit = netSales - totalCost;
-  const lowStockItems = displayProducts.filter(p => p.stock <= p.minStock).length;
-  const inventoryValue = displayProducts.reduce((sum, p) => sum + (p.tp * p.stock), 0);
+  const validInvoices = useMemo(
+    () => invoices.filter(inv => inv.status !== 'Returned'),
+    [invoices]
+  );
 
-  const currentMonthPrefix = new Date().toISOString().slice(0, 7);
-  const currentMonthInvoices = validInvoices.filter(inv => inv.date && inv.date.startsWith(currentMonthPrefix));
-  const currentMonthUnits = currentMonthInvoices.reduce((sum, inv) => {
-    return sum + (inv.items || []).reduce((itemSum, item) => itemSum + (item.quantity || 0), 0);
-  }, 0);
+  const { totalRevenue, netSales, totalCost, estimatedProfit, currentMonthUnits, lowStockItems, inventoryValue } = useMemo(() => {
+    const currentMonthPrefix = new Date().toISOString().slice(0, 7);
+    let rev = 0;
+    let net = 0;
+    let cost = 0;
+    let monthUnits = 0;
 
-  const adminStats = [
+    for (const inv of validInvoices) {
+      const sub = inv.subtotal || 0;
+      const disc = inv.discountTotal || 0;
+      const tax = inv.taxTotal || 0;
+      rev += sub - disc + tax;
+      net += sub - disc;
+
+      const isCurrentMonth = Boolean(inv.date && inv.date.startsWith(currentMonthPrefix));
+      const items = inv.items || [];
+      for (const item of items) {
+        const qty = item.quantity || 0;
+        const purchasePrice = productMap.get(item.productId)?.purchasePrice || 0;
+        cost += purchasePrice * qty;
+        if (isCurrentMonth) monthUnits += qty;
+      }
+    }
+
+    let lowStock = 0;
+    let invVal = 0;
+    for (const p of displayProducts) {
+      if (p.stock <= p.minStock) lowStock++;
+      invVal += (p.tp || 0) * (p.stock || 0);
+    }
+
+    return {
+      totalRevenue: rev,
+      netSales: net,
+      totalCost: cost,
+      estimatedProfit: net - cost,
+      currentMonthUnits: monthUnits,
+      lowStockItems: lowStock,
+      inventoryValue: invVal,
+    };
+  }, [validInvoices, productMap, displayProducts]);
+
+  const adminStats = useMemo(() => [
     { label: 'Critical Assets', value: lowStockItems, icon: AlertTriangle, color: 'text-red-600', bg: 'bg-red-50', trend: 'Reorder Now' },
     { label: 'Total Invoices', value: invoices.length, icon: FileText, color: 'text-blue-600', bg: 'bg-blue-50', trend: 'Issued' },
     { label: 'Total Products', value: products.length, icon: Package, color: 'text-indigo-600', bg: 'bg-indigo-50', trend: 'Catalog' },
     { label: 'Total Monthly Sales', value: `${currentMonthUnits.toLocaleString()} Units`, icon: TrendingUp, color: 'text-green-600', bg: 'bg-green-50', trend: 'This Month' },
-  ];
+  ], [lowStockItems, invoices.length, products.length, currentMonthUnits]);
 
-  // Calculate Yearly Sales Data (Value and Units)
+  // Calculate Yearly Sales Data (Value and Units) in a single O(N) pass
   const yearlyData = useMemo(() => {
     const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    return monthsShort.map((monthName, idx) => {
-      const monthStr = (idx + 1).toString().padStart(2, '0');
-      const yearMonthPrefix = `${chartYear}-${monthStr}`;
-      
-      const monthlyInvoices = validInvoices.filter(inv => inv.date && inv.date.startsWith(yearMonthPrefix));
-      
-      const totalVal = monthlyInvoices.reduce((sum, inv) => sum + (inv.total || 0), 0);
-      const totalUnits = monthlyInvoices.reduce((sum, inv) => {
-        return sum + (inv.items || []).reduce((itemSum, item) => itemSum + (item.quantity || 0), 0);
-      }, 0);
+    const totals = Array.from({ length: 12 }, () => ({ value: 0, units: 0 }));
+    const yearPrefix = `${chartYear}-`;
 
-      return {
-        name: monthName,
-        value: totalVal,
-        units: totalUnits,
-      };
-    });
+    for (const inv of validInvoices) {
+      if (!inv.date || !inv.date.startsWith(yearPrefix)) continue;
+      const mIdx = parseInt(inv.date.slice(5, 7), 10) - 1;
+      if (mIdx >= 0 && mIdx < 12) {
+        totals[mIdx].value += inv.total || 0;
+        for (const item of inv.items || []) {
+          totals[mIdx].units += item.quantity || 0;
+        }
+      }
+    }
+
+    return monthsShort.map((monthName, idx) => ({
+      name: monthName,
+      value: totals[idx].value,
+      units: totals[idx].units,
+    }));
   }, [validInvoices, chartYear]);
 
-  // Calculate Monthly Sales Data (Value and Units)
+  // Calculate Monthly Sales Data (Value and Units) in a single O(N) pass
   const monthlyData = useMemo(() => {
     const [yr, m] = chartMonth.split('-').map(Number);
     if (isNaN(yr) || isNaN(m)) return [];
     
-    // Get last day of the month
     const daysInMonth = new Date(yr, m, 0).getDate();
-    
+    const byDay = new Map<string, { value: number; units: number }>();
+
+    for (const inv of validInvoices) {
+      if (!inv.date || !inv.date.startsWith(chartMonth)) continue;
+      const entry = byDay.get(inv.date) || { value: 0, units: 0 };
+      entry.value += inv.total || 0;
+      for (const item of inv.items || []) {
+        entry.units += item.quantity || 0;
+      }
+      byDay.set(inv.date, entry);
+    }
+
     const data = [];
     for (let day = 1; day <= daysInMonth; day++) {
-      const dayStr = day.toString().padStart(2, '0');
-      const fullDate = `${chartMonth}-${dayStr}`;
-      
-      const dailyInvoices = validInvoices.filter(inv => inv.date === fullDate);
-      
-      const totalVal = dailyInvoices.reduce((sum, inv) => sum + (inv.total || 0), 0);
-      const totalUnits = dailyInvoices.reduce((sum, inv) => {
-        return sum + (inv.items || []).reduce((itemSum, item) => itemSum + (item.quantity || 0), 0);
-      }, 0);
-
+      const fullDate = `${chartMonth}-${day.toString().padStart(2, '0')}`;
+      const entry = byDay.get(fullDate);
       data.push({
         day: `${day}`,
         date: fullDate,
-        value: totalVal,
-        units: totalUnits,
+        value: entry?.value || 0,
+        units: entry?.units || 0,
       });
     }
     return data;
   }, [validInvoices, chartMonth]);
 
-  // Calculate Yearly Inventory Flow Data (Inflow vs Outflow units)
+  // Calculate Yearly Inventory Flow Data (Inflow vs Outflow units) in O(N)
   const yearlyFlowData = useMemo(() => {
     const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    return monthsShort.map((monthName, idx) => {
-      const monthStr = (idx + 1).toString().padStart(2, '0');
-      const yearMonthPrefix = `${chartYear}-${monthStr}`;
-      
-      const monthlyTxs = transactions.filter(t => t.date && t.date.startsWith(yearMonthPrefix));
-      
-      const stockIn = monthlyTxs
-        .filter(t => t.type === 'IN' || t.type === 'RETURN')
-        .reduce((sum, t) => sum + (t.quantity || 0), 0);
-        
-      const stockOut = monthlyTxs
-        .filter(t => t.type === 'OUT')
-        .reduce((sum, t) => sum + (t.quantity || 0), 0);
+    const totals = Array.from({ length: 12 }, () => ({ stockIn: 0, stockOut: 0 }));
+    const yearPrefix = `${chartYear}-`;
 
-      return {
-        name: monthName,
-        stockIn,
-        stockOut,
-      };
-    });
+    for (const t of transactions) {
+      if (!t.date || !t.date.startsWith(yearPrefix)) continue;
+      const mIdx = parseInt(t.date.slice(5, 7), 10) - 1;
+      if (mIdx >= 0 && mIdx < 12) {
+        if (t.type === 'IN' || t.type === 'RETURN') totals[mIdx].stockIn += t.quantity || 0;
+        else if (t.type === 'OUT') totals[mIdx].stockOut += t.quantity || 0;
+      }
+    }
+
+    return monthsShort.map((monthName, idx) => ({
+      name: monthName,
+      stockIn: totals[idx].stockIn,
+      stockOut: totals[idx].stockOut,
+    }));
   }, [transactions, chartYear]);
 
-  // Calculate Monthly Inventory Flow Data (Inflow vs Outflow units by day)
+  // Calculate Monthly Inventory Flow Data (Inflow vs Outflow units by day) in O(N)
   const monthlyFlowData = useMemo(() => {
     const [yr, m] = chartMonth.split('-').map(Number);
     if (isNaN(yr) || isNaN(m)) return [];
     
-    // Get last day of the month
     const daysInMonth = new Date(yr, m, 0).getDate();
-    
+    const byDay = new Map<string, { stockIn: number; stockOut: number }>();
+
+    for (const t of transactions) {
+      if (!t.date || !t.date.startsWith(chartMonth)) continue;
+      const entry = byDay.get(t.date) || { stockIn: 0, stockOut: 0 };
+      if (t.type === 'IN' || t.type === 'RETURN') entry.stockIn += t.quantity || 0;
+      else if (t.type === 'OUT') entry.stockOut += t.quantity || 0;
+      byDay.set(t.date, entry);
+    }
+
     const data = [];
     for (let day = 1; day <= daysInMonth; day++) {
-      const dayStr = day.toString().padStart(2, '0');
-      const fullDate = `${chartMonth}-${dayStr}`;
-      
-      const dailyTxs = transactions.filter(t => t.date === fullDate);
-      
-      const stockIn = dailyTxs
-        .filter(t => t.type === 'IN' || t.type === 'RETURN')
-        .reduce((sum, t) => sum + (t.quantity || 0), 0);
-        
-      const stockOut = dailyTxs
-        .filter(t => t.type === 'OUT')
-        .reduce((sum, t) => sum + (t.quantity || 0), 0);
-
+      const fullDate = `${chartMonth}-${day.toString().padStart(2, '0')}`;
+      const entry = byDay.get(fullDate);
       data.push({
         day: `${day}`,
         date: fullDate,
-        stockIn,
-        stockOut,
+        stockIn: entry?.stockIn || 0,
+        stockOut: entry?.stockOut || 0,
       });
     }
     return data;
@@ -280,12 +347,12 @@ const Dashboard: React.FC<DashboardProps> = ({ products, invoices, role, userId,
     return Array.from(yearsSet).sort((a, b) => b - a);
   }, [invoices]);
 
-  const staffStats = [
+  const staffStats = useMemo(() => [
     { label: 'Total Assets', value: staffProducts.length, icon: Package, color: 'text-gray-900', bg: 'bg-gray-100', trend: 'Portfolio' },
     { label: 'Monthly In', value: monthlyIn, icon: ArrowUpRight, color: 'text-green-600', bg: 'bg-green-50', trend: 'Received' },
     { label: 'Monthly Out', value: monthlyOut, icon: ArrowDownLeft, color: 'text-blue-600', bg: 'bg-blue-50', trend: 'Dispatched' },
     { label: 'Alerts', value: lowStockItems, icon: AlertTriangle, color: 'text-red-600', bg: 'bg-red-50', trend: 'Low Stock' },
-  ];
+  ], [staffProducts.length, monthlyIn, monthlyOut, lowStockItems]);
 
   const activeStats = role === 'Admin' ? adminStats : staffStats;
 
@@ -327,8 +394,7 @@ const Dashboard: React.FC<DashboardProps> = ({ products, invoices, role, userId,
              <span className="text-xs font-black uppercase tracking-widest text-gray-600">v2.5 Live</span>
           </div>
         </div>
-        <div className="absolute top-0 right-0 w-64 h-64 bg-yellow-50 rounded-full -mr-32 -mt-32 blur-[80px] opacity-50"></div>
-        <div className="absolute bottom-0 left-0 w-48 h-48 bg-indigo-50 rounded-full -ml-24 -mb-24 blur-[60px] opacity-40"></div>
+        <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_right,_rgba(254,249,195,0.45),_transparent_45%),radial-gradient(circle_at_bottom_left,_rgba(238,242,255,0.4),_transparent_40%)] pointer-events-none"></div>
       </div>
 
       {role === 'Admin' && (

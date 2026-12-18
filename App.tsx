@@ -312,24 +312,21 @@ const App: React.FC = () => {
   }
 
   const ActiveComponent = {
-    dashboard: <Dashboard products={products} invoices={invoices} clients={clients} role={effectiveRole} userId={user?.id || ''} onNavigate={setActiveView} />,
-    inventory: <Inventory products={products} onUpdate={refreshData} role={effectiveRole} userId={user?.id} userEmail={user?.email} />,
+    dashboard: <Dashboard products={products} invoices={invoices} clients={clients} transactions={transactions} role={effectiveRole} userId={user?.id || ''} onNavigate={setActiveView} />,
+    inventory: <Inventory products={products} transactions={transactions} onUpdate={refreshData} role={effectiveRole} userId={user?.id} userEmail={user?.email} />,
     invoices: <Invoices invoices={invoices} products={products} clients={clients} onUpdate={refreshData} role={effectiveRole} userId={user?.id} userEmail={user?.email} initialClientId={preselectedClientId} onClearInitialClient={() => setPreselectedClientId(null)} />,
     recurring: <RecurringInvoices products={products} clients={clients} onUpdate={refreshData} role={effectiveRole} userId={user?.id} />,
     clients: <Clients clients={clients} invoices={invoices} onUpdate={refreshData} onCreateInvoice={handleCreateInvoiceForClient} role={effectiveRole} userId={user?.id} />,
     reports: <SalesReport products={products} invoices={invoices} transactions={transactions} role={effectiveRole} userId={user?.id || ''} />,
-    'admin-office': isAdmin ? <AdminOffice onUpdate={refreshData} onNavigate={setActiveView} invoices={invoices} clients={clients} products={products} userId={user?.id} userEmail={user?.email} role={effectiveRole} /> : <Dashboard products={products} invoices={invoices} clients={clients} role={effectiveRole} userId={user?.id || ''} onNavigate={setActiveView} />,
-    users: isAdmin ? <AdminOffice onUpdate={refreshData} onNavigate={setActiveView} invoices={invoices} clients={clients} products={products} userId={user?.id} userEmail={user?.email} role={effectiveRole} /> : <Dashboard products={products} invoices={invoices} clients={clients} role={effectiveRole} userId={user?.id || ''} onNavigate={setActiveView} />,
+    'admin-office': isAdmin ? <AdminOffice onUpdate={refreshData} onNavigate={setActiveView} invoices={invoices} clients={clients} products={products} transactions={transactions} userId={user?.id} userEmail={user?.email} role={effectiveRole} /> : <Dashboard products={products} invoices={invoices} clients={clients} transactions={transactions} role={effectiveRole} userId={user?.id || ''} onNavigate={setActiveView} />,
+    users: isAdmin ? <AdminOffice onUpdate={refreshData} onNavigate={setActiveView} invoices={invoices} clients={clients} products={products} transactions={transactions} userId={user?.id} userEmail={user?.email} role={effectiveRole} /> : <Dashboard products={products} invoices={invoices} clients={clients} transactions={transactions} role={effectiveRole} userId={user?.id || ''} onNavigate={setActiveView} />,
     settings: <SettingsView role={effectiveRole} userId={user?.id || ''} />,
   }[activeView];
 
   return (
     <div className="h-screen flex bg-gray-50 text-gray-900 overflow-hidden relative print:h-auto print:overflow-visible">
-      {/* Luxury Background Elements for the entire app */}
-      <div className="absolute top-0 left-0 w-full h-full bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-yellow-50/10 via-transparent to-transparent pointer-events-none no-print"></div>
-      <div className="absolute -top-48 -left-48 w-96 h-96 bg-yellow-100 rounded-full blur-[120px] opacity-20 pointer-events-none no-print"></div>
-      <div className="absolute -bottom-48 -right-48 w-96 h-96 bg-gray-200 rounded-full blur-[120px] opacity-20 pointer-events-none no-print"></div>
-      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[800px] h-[800px] bg-indigo-50/5 rounded-full blur-[160px] pointer-events-none no-print"></div>
+      {/* Lightweight Background Accent without heavy GPU blur repaints */}
+      <div className="absolute top-0 left-0 w-full h-full bg-[radial-gradient(circle_at_top_left,_rgba(254,249,195,0.22),_transparent_45%),radial-gradient(circle_at_bottom_right,_rgba(229,231,235,0.25),_transparent_45%)] pointer-events-none no-print"></div>
 
       <aside className={`fixed inset-y-0 left-0 z-50 w-72 bg-white border-r border-gray-200 transform transition-transform duration-300 no-print ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}>
         <div className="h-full flex flex-col p-6 overflow-y-auto">
@@ -409,7 +406,7 @@ const App: React.FC = () => {
       </aside>
 
       <main className={`flex-1 flex flex-col min-w-0 transition-all duration-300 print:ml-0 print:h-auto print:overflow-visible ${isSidebarOpen ? 'md:ml-72' : 'ml-0'}`}>
-        <header className="h-20 bg-white/90 backdrop-blur-xl border-b border-gray-200 flex items-center justify-between px-6 sticky top-0 z-40 shadow-sm no-print">
+        <header className="h-20 bg-white/95 border-b border-gray-200 flex items-center justify-between px-6 sticky top-0 z-40 shadow-sm no-print">
           <div className="flex items-center gap-4">
             <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2.5 bg-gray-50 text-gray-400 border border-gray-200 rounded-xl hover:text-black hover:border-black transition-all"><PanelLeft size={20} /></button>
             <h2 className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-400 hidden sm:block">Infrastructure Management Hub</h2>

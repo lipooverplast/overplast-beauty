@@ -97,7 +97,7 @@ const getUserId = async () => {
 /**
  * Helper to retry database operations on transient network errors.
  */
-async function withRetry(fn: () => any, maxRetries = 5, initialDelay = 1500): Promise<any> {
+async function withRetry(fn: () => any, maxRetries = 3, initialDelay = 500): Promise<any> {
   let lastError: any;
   for (let i = 0; i < maxRetries; i++) {
     try {

@@ -21,6 +21,9 @@ const Clients: React.FC<ClientsProps> = ({ clients, invoices, onUpdate, onCreate
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [showAllClients, setShowAllClients] = useState(false);
+  const CLIENTS_PAGE_SIZE = 30;
   
   // Filter clients based on search term
   const filteredClients = React.useMemo(() => {
@@ -33,6 +36,32 @@ const Clients: React.FC<ClientsProps> = ({ clients, invoices, onUpdate, onCreate
       (c.hospitalName || '').toLowerCase().includes(term)
     );
   }, [clients, searchTerm]);
+
+  React.useEffect(() => {
+    setCurrentPage(1);
+  }, [searchTerm]);
+
+  const outstandingByClient = React.useMemo(() => {
+    const map = new Map<string, number>();
+    for (const inv of invoices) {
+      if (!inv.clientId || inv.status === 'Returned') continue;
+      const netTotal = Math.max(0, (inv.subtotal || 0) - (inv.discountTotal || 0) + (inv.taxTotal || 0)) || inv.total;
+      const rawPaid = Number(inv.paidAmount) || 0;
+      const paid = (inv.paymentMethod || 'Cash') === 'Cash'
+        ? netTotal
+        : (inv.status === 'Pending' && netTotal > 0 && rawPaid >= netTotal ? 0 : Math.min(rawPaid, netTotal));
+      const balance = Math.max(0, netTotal - paid);
+      if (balance > 0) {
+        map.set(inv.clientId, (map.get(inv.clientId) || 0) + balance);
+      }
+    }
+    return map;
+  }, [invoices]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredClients.length / CLIENTS_PAGE_SIZE));
+  const displayedClients = showAllClients
+    ? filteredClients
+    : filteredClients.slice((currentPage - 1) * CLIENTS_PAGE_SIZE, currentPage * CLIENTS_PAGE_SIZE);
   
   // Delete State
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -180,17 +209,9 @@ const Clients: React.FC<ClientsProps> = ({ clients, invoices, onUpdate, onCreate
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-6">
-        {filteredClients && filteredClients.length > 0 ? filteredClients.map(client => {
+        {displayedClients && displayedClients.length > 0 ? displayedClients.map(client => {
           const isDeleting = deletingId === client.id;
-          const clientInvoices = invoices.filter(inv => inv.clientId === client.id && inv.status !== 'Returned');
-          const totalOutstanding = clientInvoices.reduce((sum, inv) => {
-            const netTotal = Math.max(0, (inv.subtotal || 0) - (inv.discountTotal || 0) + (inv.taxTotal || 0)) || inv.total;
-            const rawPaid = Number(inv.paidAmount) || 0;
-            const paid = (inv.paymentMethod || 'Cash') === 'Cash'
-              ? netTotal
-              : (inv.status === 'Pending' && netTotal > 0 && rawPaid >= netTotal ? 0 : Math.min(rawPaid, netTotal));
-            return sum + Math.max(0, netTotal - paid);
-          }, 0);
+          const totalOutstanding = outstandingByClient.get(client.id) || 0;
 
           return (
             <div key={client.id} className="bg-white p-6 rounded-[2.5rem] border border-gray-200 shadow-sm hover:shadow-xl transition-all group relative overflow-hidden">
@@ -275,6 +296,41 @@ const Clients: React.FC<ClientsProps> = ({ clients, invoices, onUpdate, onCreate
           </div>
         )}
       </div>
+
+      {filteredClients.length > CLIENTS_PAGE_SIZE && (
+        <div className="flex flex-wrap items-center justify-between gap-4 bg-white px-6 py-4 rounded-2xl border border-gray-200 shadow-sm">
+          <p className="text-[11px] font-black text-gray-500 uppercase tracking-widest">
+            Showing {showAllClients ? filteredClients.length : `${(currentPage - 1) * CLIENTS_PAGE_SIZE + 1}–${Math.min(currentPage * CLIENTS_PAGE_SIZE, filteredClients.length)}`} of {filteredClients.length} Clients
+          </p>
+          <div className="flex items-center gap-2">
+            {!showAllClients && (
+              <>
+                <button
+                  onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                  disabled={currentPage === 1}
+                  className="px-4 py-2 bg-gray-100 hover:bg-gray-200 disabled:opacity-40 rounded-xl text-[10px] font-black uppercase tracking-widest"
+                >
+                  Prev
+                </button>
+                <span className="px-3 text-xs font-black text-gray-700">{currentPage} / {totalPages}</span>
+                <button
+                  onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                  disabled={currentPage === totalPages}
+                  className="px-4 py-2 bg-gray-100 hover:bg-gray-200 disabled:opacity-40 rounded-xl text-[10px] font-black uppercase tracking-widest"
+                >
+                  Next
+                </button>
+              </>
+            )}
+            <button
+              onClick={() => setShowAllClients(prev => !prev)}
+              className="px-4 py-2 bg-black text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-gray-800"
+            >
+              {showAllClients ? 'Paginate (30)' : 'Show All'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Custom Deletion Confirmation Modal */}
       {showDeleteConfirm && clientToDelete && (

@@ -100,7 +100,7 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
     return Array.from(monthsSet).sort((a, b) => b.localeCompare(a));
   }, [invoices, transactions]);
 
-  const reportData = useMemo(() => {
+  const computedReportRows = useMemo(() => {
     const isStaff = role?.toLowerCase() === 'staff';
     
     const filteredInvoices = isStaff 
@@ -114,23 +114,66 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
     let monthlyInvoices: Invoice[] = [];
     let monthlyTransactions: StockTransaction[] = [];
     let rangeStart = '';
-    let rangeEnd = '';
 
     if (reportMode === 'monthly') {
       const monthStr = selectedMonth;
       rangeStart = monthStr + '-01';
-      rangeEnd = monthStr + '-31'; // Simplified for filtering
       monthlyInvoices = filteredInvoices.filter(inv => inv.date.startsWith(monthStr) && inv.status !== 'Returned');
       monthlyTransactions = filteredTransactions.filter(t => t.date.startsWith(monthStr));
     } else {
       rangeStart = startDate;
-      rangeEnd = endDate;
       monthlyInvoices = filteredInvoices.filter(inv => inv.date >= startDate && inv.date <= endDate && inv.status !== 'Returned');
       monthlyTransactions = filteredTransactions.filter(t => t.date >= startDate && t.date <= endDate);
     }
 
+    // Pre-index invoices and transactions by productId in O(N) to avoid nested O(N^2) filtering per product group
+    const monthlyInvoicesByProduct = new Map<string, Set<Invoice>>();
+    for (const inv of monthlyInvoices) {
+      for (const item of inv.items || []) {
+        let set = monthlyInvoicesByProduct.get(item.productId);
+        if (!set) {
+          set = new Set<Invoice>();
+          monthlyInvoicesByProduct.set(item.productId, set);
+        }
+        set.add(inv);
+      }
+    }
+
+    const txSourceForOpening = isStaff ? filteredTransactions : transactions;
+    const openingAggByProduct = new Map<string, { beforeIn: number; beforeOut: number; beforeReturn: number; afterIn: number; afterOut: number; afterReturn: number }>();
+    for (const t of txSourceForOpening) {
+      if (!t.productId) continue;
+      let agg = openingAggByProduct.get(t.productId);
+      if (!agg) {
+        agg = { beforeIn: 0, beforeOut: 0, beforeReturn: 0, afterIn: 0, afterOut: 0, afterReturn: 0 };
+        openingAggByProduct.set(t.productId, agg);
+      }
+      const qty = t.quantity || 0;
+      if (t.date < rangeStart) {
+        if (t.type === 'IN') agg.beforeIn += qty;
+        else if (t.type === 'OUT') agg.beforeOut += qty;
+        else if (t.type === 'RETURN') agg.beforeReturn += qty;
+      } else {
+        if (t.type === 'IN') agg.afterIn += qty;
+        else if (t.type === 'OUT') agg.afterOut += qty;
+        else if (t.type === 'RETURN') agg.afterReturn += qty;
+      }
+    }
+
+    const monthlyFlowByProduct = new Map<string, { received: number; returned: number }>();
+    for (const t of monthlyTransactions) {
+      if (!t.productId) continue;
+      let agg = monthlyFlowByProduct.get(t.productId);
+      if (!agg) {
+        agg = { received: 0, returned: 0 };
+        monthlyFlowByProduct.set(t.productId, agg);
+      }
+      if (t.type === 'IN') agg.received += t.quantity || 0;
+      else if (t.type === 'RETURN') agg.returned += t.quantity || 0;
+    }
+
     // Group products by name and size to avoid duplicates in the report
-    const groupedProductsMap = new Map<string, { name: string, size: string, ids: string[], originalProducts: Product[] }>();
+    const groupedProductsMap = new Map<string, { name: string, size: string, ids: string[], idSet: Set<string>, originalProducts: Product[] }>();
     
     products.forEach(p => {
       const key = `${p.name.trim().toLowerCase()}|${(p.size || '').trim().toLowerCase()}`;
@@ -139,11 +182,13 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
           name: p.name, 
           size: p.size || '-', 
           ids: [p.id],
+          idSet: new Set([p.id]),
           originalProducts: [p]
         });
       } else {
         const group = groupedProductsMap.get(key)!;
         group.ids.push(p.id);
+        group.idSet.add(p.id);
         group.originalProducts.push(p);
       }
     });
@@ -151,53 +196,60 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
     const uniqueGroups = Array.from(groupedProductsMap.values());
 
     return uniqueGroups.map((group, index) => {
-      const productInvoices = monthlyInvoices.filter(inv => inv.items.some(i => group.ids.includes(i.productId)));
+      const productInvoiceSet = new Set<Invoice>();
+      for (const pid of group.ids) {
+        const set = monthlyInvoicesByProduct.get(pid);
+        if (set) set.forEach(inv => productInvoiceSet.add(inv));
+      }
+      const productInvoices = Array.from(productInvoiceSet);
       
-      // Use the first product in the group as the base for static details
       const baseProduct = group.originalProducts[0];
       
-      // Get TP from invoice if available, else use base product default
       let displayTp = baseProduct.tp;
       if (productInvoices.length > 0) {
-        const firstItem = productInvoices[0].items.find(i => group.ids.includes(i.productId));
+        const firstItem = productInvoices[0].items.find(i => group.idSet.has(i.productId));
         if (firstItem) displayTp = firstItem.tp;
       }
 
-      // Calculate Opening Stock (Aggregated for all IDs in the group)
       let openingStockUnit = 0;
-      
       if (isStaff) {
-        // For staff, opening stock is the sum of THEIR transactions before the range start
-        const transactionsBeforeRange = filteredTransactions.filter(t => 
-          group.ids.includes(t.productId) && 
-          t.date < rangeStart
-        );
-        
-        const inBefore = transactionsBeforeRange.filter(t => t.type === 'IN').reduce((sum, t) => sum + t.quantity, 0);
-        const outBefore = transactionsBeforeRange.filter(t => t.type === 'OUT').reduce((sum, t) => sum + t.quantity, 0);
-        const returnBefore = transactionsBeforeRange.filter(t => t.type === 'RETURN').reduce((sum, t) => sum + t.quantity, 0);
-        
+        let inBefore = 0, outBefore = 0, returnBefore = 0;
+        for (const pid of group.ids) {
+          const agg = openingAggByProduct.get(pid);
+          if (agg) {
+            inBefore += agg.beforeIn;
+            outBefore += agg.beforeOut;
+            returnBefore += agg.beforeReturn;
+          }
+        }
         openingStockUnit = inBefore - outBefore - returnBefore;
       } else {
-        // For admin, opening stock is global: sum of current stocks minus all transactions after range start
         const totalCurrentStock = group.originalProducts.reduce((sum, p) => sum + p.stock, 0);
-        const transactionsAfterStart = transactions.filter(t => group.ids.includes(t.productId) && t.date >= rangeStart);
-        const inAfterStart = transactionsAfterStart.filter(t => t.type === 'IN').reduce((sum, t) => sum + t.quantity, 0);
-        const outAfterStart = transactionsAfterStart.filter(t => t.type === 'OUT').reduce((sum, t) => sum + t.quantity, 0);
-        const returnAfterStart = transactionsAfterStart.filter(t => t.type === 'RETURN').reduce((sum, t) => sum + t.quantity, 0);
-        
+        let inAfterStart = 0, outAfterStart = 0, returnAfterStart = 0;
+        for (const pid of group.ids) {
+          const agg = openingAggByProduct.get(pid);
+          if (agg) {
+            inAfterStart += agg.afterIn;
+            outAfterStart += agg.afterOut;
+            returnAfterStart += agg.afterReturn;
+          }
+        }
         openingStockUnit = totalCurrentStock - inAfterStart + outAfterStart + returnAfterStart;
       }
 
       const openingStockValue = openingStockUnit * displayTp;
 
-      // Monthly activity (Aggregated)
-      const receivedUnit = monthlyTransactions.filter(t => group.ids.includes(t.productId) && t.type === 'IN').reduce((sum, t) => sum + t.quantity, 0);
+      let receivedUnit = 0;
+      let returnUnit = 0;
+      for (const pid of group.ids) {
+        const agg = monthlyFlowByProduct.get(pid);
+        if (agg) {
+          receivedUnit += agg.received;
+          returnUnit += agg.returned;
+        }
+      }
       const receivedValue = receivedUnit * displayTp;
-
       const totalStockUnit = openingStockUnit + receivedUnit;
-
-      const returnUnit = monthlyTransactions.filter(t => group.ids.includes(t.productId) && t.type === 'RETURN').reduce((sum, t) => sum + t.quantity, 0);
       const returnValue = returnUnit * displayTp;
 
       let discount = 0;
@@ -208,13 +260,10 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
       const salesMap = new Map<string, number>();
 
       productInvoices.forEach(inv => {
-        const matchingItems = inv.items.filter(i => group.ids.includes(i.productId));
-        
-        matchingItems.forEach(item => {
-          // Calculate item-level discount amount
+        for (const item of inv.items || []) {
+          if (!group.idSet.has(item.productId)) continue;
           const itemGross = item.tp * item.quantity;
-          const itemDiscountAmount = itemGross - item.total;
-          discount += itemDiscountAmount;
+          discount += itemGross - item.total;
           
           if (inv.paymentMethod === 'Cash') {
             cashSalesUnit += item.quantity;
@@ -226,7 +275,7 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
 
           const displayName = cleanEmailToLocation(inv.salesPerson || inv.createdByName);
           salesMap.set(displayName, (salesMap.get(displayName) || 0) + item.quantity);
-        });
+        }
       });
 
       const totalSalesUnit = cashSalesUnit + creditSalesUnit;
@@ -239,12 +288,11 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
         .map(([name, qty]) => `${name} (${qty})`)
         .join(', ') || '-';
 
-      // Join batch numbers if they are different
       const batchNos = Array.from(new Set(group.originalProducts.map(p => p.batchNo).filter(Boolean))).join(', ') || '-';
 
       return {
         srn: index + 1,
-        id: baseProduct.id, // Use the first ID as a reference
+        id: baseProduct.id,
         name: group.name,
         batchNo: batchNos,
         size: group.size,
@@ -270,45 +318,42 @@ const SalesReport: React.FC<SalesReportProps> = ({ products, invoices, transacti
         closingStockValue,
         hasActivity: receivedUnit !== 0 || totalSalesUnit !== 0 || returnUnit !== 0
       };
-    }).filter(item => {
-      // Only show products with activity in the selected month
-      if (!item.hasActivity) return false;
+    }).filter(item => item.hasActivity);
+  }, [products, invoices, transactions, selectedMonth, reportMode, startDate, endDate, role, userId]);
 
-      const matchesSrn = String(item.srn).includes(searchSrn);
-      const matchesProduct = item.name.toLowerCase().includes(searchProduct.toLowerCase());
-      const matchesBatchNo = item.batchNo.toLowerCase().includes(searchBatchNo.toLowerCase());
-      const matchesCategory = searchCategory === 'All' || item.category === searchCategory;
-      const matchesSize = searchSize === 'All' || item.size === searchSize;
-      const matchesMrp = String(item.mrp).includes(searchMrp);
-      const matchesTp = String(item.tp).includes(searchTp);
-      const matchesSalesPerson = item.salesPersons.toLowerCase().includes(searchSalesPerson.toLowerCase());
-      const matchesOpeningStockUnit = String(item.openingStockUnit).includes(searchOpeningStockUnit);
-      const matchesOpeningStockValue = String(item.openingStockValue).includes(searchOpeningStockValue);
-      const matchesReceivedUnit = String(item.receivedUnit).includes(searchReceivedUnit);
-      const matchesReceivedValue = String(item.receivedValue).includes(searchReceivedValue);
-      const matchesTotalStockUnit = String(item.totalStockUnit).includes(searchTotalStockUnit);
-      const matchesReturnUnit = String(item.returnUnit).includes(searchReturnUnit);
-      const matchesReturnValue = String(item.returnValue).includes(searchReturnValue);
-      const matchesDiscount = String(item.discount).includes(searchDiscount);
-      const matchesCashSalesUnit = String(item.cashSalesUnit).includes(searchCashSalesUnit);
-      const matchesCashSalesValue = String(item.cashSalesValue).includes(searchCashSalesValue);
-      const matchesCreditSalesUnit = String(item.creditSalesUnit).includes(searchCreditSalesUnit);
-      const matchesCreditSalesValue = String(item.creditSalesValue).includes(searchCreditSalesValue);
-      const matchesTotalSalesUnit = String(item.totalSalesUnit).includes(searchTotalSalesUnit);
-      const matchesTotalSalesValue = String(item.totalSalesValue).includes(searchTotalSalesValue);
-      const matchesClosingStockUnit = String(item.closingStockUnit).includes(searchClosingStockUnit);
-      const matchesClosingStockValue = String(item.closingStockValue).includes(searchClosingStockValue);
-      
-      return matchesSrn && matchesProduct && matchesBatchNo && matchesCategory && matchesSize && matchesMrp && matchesTp && 
-             matchesSalesPerson && matchesOpeningStockUnit && matchesOpeningStockValue && 
-             matchesReceivedUnit && matchesReceivedValue && matchesTotalStockUnit && 
-             matchesReturnUnit && matchesReturnValue && matchesDiscount && 
-             matchesCashSalesUnit && matchesCashSalesValue && 
-             matchesCreditSalesUnit && matchesCreditSalesValue && 
-             matchesTotalSalesUnit && matchesTotalSalesValue && 
-             matchesClosingStockUnit && matchesClosingStockValue;
+  const reportData = useMemo(() => {
+    const productQ = searchProduct.toLowerCase();
+    const batchQ = searchBatchNo.toLowerCase();
+    const salesPersonQ = searchSalesPerson.toLowerCase();
+
+    return computedReportRows.filter(item => {
+      if (searchSrn && !String(item.srn).includes(searchSrn)) return false;
+      if (productQ && !item.name.toLowerCase().includes(productQ)) return false;
+      if (batchQ && !item.batchNo.toLowerCase().includes(batchQ)) return false;
+      if (searchCategory !== 'All' && item.category !== searchCategory) return false;
+      if (searchSize !== 'All' && item.size !== searchSize) return false;
+      if (searchMrp && !String(item.mrp).includes(searchMrp)) return false;
+      if (searchTp && !String(item.tp).includes(searchTp)) return false;
+      if (salesPersonQ && !item.salesPersons.toLowerCase().includes(salesPersonQ)) return false;
+      if (searchOpeningStockUnit && !String(item.openingStockUnit).includes(searchOpeningStockUnit)) return false;
+      if (searchOpeningStockValue && !String(item.openingStockValue).includes(searchOpeningStockValue)) return false;
+      if (searchReceivedUnit && !String(item.receivedUnit).includes(searchReceivedUnit)) return false;
+      if (searchReceivedValue && !String(item.receivedValue).includes(searchReceivedValue)) return false;
+      if (searchTotalStockUnit && !String(item.totalStockUnit).includes(searchTotalStockUnit)) return false;
+      if (searchReturnUnit && !String(item.returnUnit).includes(searchReturnUnit)) return false;
+      if (searchReturnValue && !String(item.returnValue).includes(searchReturnValue)) return false;
+      if (searchDiscount && !String(item.discount).includes(searchDiscount)) return false;
+      if (searchCashSalesUnit && !String(item.cashSalesUnit).includes(searchCashSalesUnit)) return false;
+      if (searchCashSalesValue && !String(item.cashSalesValue).includes(searchCashSalesValue)) return false;
+      if (searchCreditSalesUnit && !String(item.creditSalesUnit).includes(searchCreditSalesUnit)) return false;
+      if (searchCreditSalesValue && !String(item.creditSalesValue).includes(searchCreditSalesValue)) return false;
+      if (searchTotalSalesUnit && !String(item.totalSalesUnit).includes(searchTotalSalesUnit)) return false;
+      if (searchTotalSalesValue && !String(item.totalSalesValue).includes(searchTotalSalesValue)) return false;
+      if (searchClosingStockUnit && !String(item.closingStockUnit).includes(searchClosingStockUnit)) return false;
+      if (searchClosingStockValue && !String(item.closingStockValue).includes(searchClosingStockValue)) return false;
+      return true;
     });
-  }, [products, invoices, transactions, selectedMonth, reportMode, startDate, endDate, searchSrn, searchProduct, searchBatchNo, searchCategory, searchSize, searchMrp, searchTp, 
+  }, [computedReportRows, searchSrn, searchProduct, searchBatchNo, searchCategory, searchSize, searchMrp, searchTp, 
       searchSalesPerson, searchOpeningStockUnit, searchOpeningStockValue, searchReceivedUnit, searchReceivedValue, 
       searchTotalStockUnit, searchReturnUnit, searchReturnValue, searchDiscount, 
       searchCashSalesUnit, searchCashSalesValue, searchCreditSalesUnit, searchCreditSalesValue, 

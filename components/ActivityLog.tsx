@@ -26,35 +26,133 @@ interface ActivityLogProps {
   invoices?: Invoice[];
   clients?: Client[];
   products?: Product[];
+  transactions?: StockTransaction[];
+  profiles?: Profile[];
   onRefresh?: () => void;
   userId?: string;
   role?: UserRole;
 }
 
-const ActivityLog: React.FC<ActivityLogProps> = ({ invoices: propInvoices, clients: propClients, products: propProducts, onRefresh, userId, role }) => {
-  const [loading, setLoading] = useState(!propInvoices);
-  const [activities, setActivities] = useState<ActivityItem[]>([]);
+const buildActivitiesList = (
+  transactions: StockTransaction[],
+  invoices: Invoice[],
+  clients: Client[],
+  products: Product[]
+): ActivityItem[] => {
+  const allActivities: ActivityItem[] = [];
+
+  const earliestProductTx = new Map<string, string>();
+  for (const t of transactions) {
+    allActivities.push({
+      id: t.id,
+      type: 'transaction',
+      action: t.type === 'IN' ? 'Stock Added' : (t.type === 'RETURN' ? 'Stock Returned' : 'Stock Removed'),
+      user: t.createdBy || 'Unknown',
+      userName: t.createdByName || 'Unknown User',
+      timestamp: t.createdAt || t.date,
+      details: `${t.type === 'IN' ? '+' : '-'}${t.quantity} ${t.productName}`,
+      metadata: t
+    });
+
+    const ts = t.createdAt || t.date;
+    if (t.productId && ts) {
+      const prev = earliestProductTx.get(t.productId);
+      if (!prev || new Date(ts).getTime() < new Date(prev).getTime()) {
+        earliestProductTx.set(t.productId, ts);
+      }
+    }
+  }
+
+  for (const inv of invoices) {
+    allActivities.push({
+      id: inv.id,
+      type: 'invoice',
+      action: 'Invoice Created',
+      user: inv.createdBy || 'Unknown',
+      userName: inv.createdByName || 'Unknown User',
+      timestamp: inv.createdAt || inv.date,
+      details: `Invoice #${inv.invoiceNumber} for ${inv.clientName} - Rs. ${inv.total.toLocaleString()}`,
+      metadata: inv
+    });
+  }
+
+  for (const c of clients) {
+    allActivities.push({
+      id: c.id,
+      type: 'client',
+      action: 'Client Registered',
+      user: c.createdBy || 'Unknown',
+      userName: c.createdByName || 'Unknown User',
+      timestamp: c.createdAt || '2026-07-17T07:03:00.000Z',
+      details: `Client: ${c.name} (${c.hospitalName || 'No Hospital'})`,
+      metadata: c
+    });
+  }
+
+  for (const p of products) {
+    const productTimestamp = p.createdAt || (p as any).created_at || earliestProductTx.get(p.id);
+    allActivities.push({
+      id: p.id,
+      type: 'product',
+      action: 'Product Added',
+      user: p.createdBy || 'Unknown',
+      userName: p.createdByName || 'Unknown User',
+      timestamp: productTimestamp || '2026-07-16T05:23:00.000Z',
+      details: `Product: ${p.name} - ${p.category}`,
+      metadata: p
+    });
+  }
+
+  allActivities.sort((a, b) => {
+    const timeA = new Date(a.timestamp).getTime();
+    const timeB = new Date(b.timestamp).getTime();
+    if (isNaN(timeA) && isNaN(timeB)) return 0;
+    if (isNaN(timeA)) return 1;
+    if (isNaN(timeB)) return -1;
+    return timeB - timeA;
+  });
+
+  return allActivities;
+};
+
+const ActivityLog: React.FC<ActivityLogProps> = ({
+  invoices: propInvoices,
+  clients: propClients,
+  products: propProducts,
+  transactions: propTransactions,
+  profiles: propProfiles,
+  onRefresh,
+  userId,
+  role
+}) => {
+  const hasSharedData = propInvoices !== undefined && propClients !== undefined && propProducts !== undefined && propTransactions !== undefined;
+  const [loading, setLoading] = useState(!hasSharedData);
+  const [fetchedActivities, setFetchedActivities] = useState<ActivityItem[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
   const [selectedUser, setSelectedUser] = useState<string>('all');
   const [selectedMonth, setSelectedMonth] = useState<string>(new Date().toISOString().slice(0, 7)); // YYYY-MM
   const [selectedDate, setSelectedDate] = useState<string>(''); // YYYY-MM-DD
-  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profiles, setProfiles] = useState<Profile[]>(propProfiles || []);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
   useEffect(() => {
+    if (propProfiles) setProfiles(propProfiles);
+  }, [propProfiles]);
+
+  useEffect(() => {
+    if (hasSharedData) {
+      setLoading(false);
+      if (!propProfiles) {
+        db.getAllProfiles().then(setProfiles).catch(() => {});
+      }
+      return;
+    }
     fetchActivities();
-    
-    // Auto-refresh every 60 seconds for live updates in the admin panel
-    const interval = setInterval(fetchActivities, 60000);
-    return () => clearInterval(interval);
-  }, [propInvoices, propClients, propProducts]);
+  }, [hasSharedData, propProfiles]);
 
   const fetchActivities = async () => {
-    // If we're not an admin, we should only see our own activities
     const filterId = role === 'Admin' ? undefined : userId;
-    
-    // We'll fetch from DB to ensure we have the most complete and up-to-date activity list
     try {
       const [transactions, invoices, clients, products, userProfiles] = await Promise.all([
         db.getStockTransactions(filterId),
@@ -65,99 +163,18 @@ const ActivityLog: React.FC<ActivityLogProps> = ({ invoices: propInvoices, clien
       ]);
 
       setProfiles(userProfiles);
-
-      const allActivities: ActivityItem[] = [];
-
-      // Process Transactions (Stock movements)
-      transactions.forEach(t => {
-        allActivities.push({
-          id: t.id,
-          type: 'transaction',
-          action: t.type === 'IN' ? 'Stock Added' : (t.type === 'RETURN' ? 'Stock Returned' : 'Stock Removed'),
-          user: t.createdBy || 'Unknown',
-          userName: t.createdByName || 'Unknown User',
-          timestamp: t.createdAt || t.date,
-          details: `${t.type === 'IN' ? '+' : '-'}${t.quantity} ${t.productName}`,
-          metadata: t
-        });
-      });
-
-      // Process Invoices
-      invoices.forEach(inv => {
-        allActivities.push({
-          id: inv.id,
-          type: 'invoice',
-          action: 'Invoice Created',
-          user: inv.createdBy || 'Unknown',
-          userName: inv.createdByName || 'Unknown User',
-          timestamp: inv.createdAt || inv.date,
-          details: `Invoice #${inv.invoiceNumber} for ${inv.clientName} - Rs. ${inv.total.toLocaleString()}`,
-          metadata: inv
-        });
-      });
-
-      // Process Clients
-      clients.forEach(c => {
-        allActivities.push({
-          id: c.id,
-          type: 'client',
-          action: 'Client Registered',
-          user: c.createdBy || 'Unknown',
-          userName: c.createdByName || 'Unknown User',
-          timestamp: c.createdAt || '2026-07-17T07:03:00.000Z',
-          details: `Client: ${c.name} (${c.hospitalName || 'No Hospital'})`,
-          metadata: c
-        });
-      });
-
-      // Process Products
-      products.forEach(p => {
-        let productTimestamp = p.createdAt || (p as any).created_at;
-        
-        if (!productTimestamp) {
-          // Fallback to the earliest stock transaction for this product
-          const productTxs = transactions.filter(t => t.productId === p.id);
-          if (productTxs.length > 0) {
-            const sortedTxs = [...productTxs].sort((a, b) => {
-              const timeA = new Date(a.createdAt || a.date).getTime();
-              const timeB = new Date(b.createdAt || b.date).getTime();
-              return timeA - timeB;
-            });
-            productTimestamp = sortedTxs[0].createdAt || sortedTxs[0].date;
-          }
-        }
-
-        allActivities.push({
-          id: p.id,
-          type: 'product',
-          action: 'Product Added',
-          user: p.createdBy || 'Unknown',
-          userName: p.createdByName || 'Unknown User',
-          timestamp: productTimestamp || '2026-07-16T05:23:00.000Z',
-          details: `Product: ${p.name} - ${p.category}`,
-          metadata: p
-        });
-      });
-
-      // Sort by timestamp descending (most recent first)
-      allActivities.sort((a, b) => {
-        const timeA = new Date(a.timestamp).getTime();
-        const timeB = new Date(b.timestamp).getTime();
-        
-        if (isNaN(timeA) && isNaN(timeB)) return 0;
-        if (isNaN(timeA)) return 1;
-        if (isNaN(timeB)) return -1;
-        
-        return timeB - timeA;
-      });
-      
-      setActivities(allActivities);
+      setFetchedActivities(buildActivitiesList(transactions, invoices, clients, products));
     } catch (err) {
       console.error("Failed to fetch activities", err);
     } finally {
       setLoading(false);
     }
   };
+
+  const activities = useMemo(() => {
+    if (!hasSharedData) return fetchedActivities;
+    return buildActivitiesList(propTransactions!, propInvoices!, propClients!, propProducts!);
+  }, [hasSharedData, fetchedActivities, propTransactions, propInvoices, propClients, propProducts]);
 
   const filteredActivities = useMemo(() => {
     return activities.filter(a => {

@@ -58,10 +58,11 @@ const AdminOffice: React.FC<{
   invoices?: Invoice[],
   clients?: Client[],
   products?: Product[],
+  transactions?: StockTransaction[],
   userId?: string,
   userEmail?: string,
   role?: UserRole
-}> = ({ onUpdate, onNavigate, invoices: propInvoices, clients: propClients, products: propProducts, userId, userEmail, role }) => {
+}> = ({ onUpdate, onNavigate, invoices: propInvoices, clients: propClients, products: propProducts, transactions: propTransactions, userId, userEmail, role }) => {
   const [activeTab, setActiveTab] = useState<'users' | 'activity' | 'infrastructure' | 'reports' | 'intelligence' | 'security' | 'sales-report'>('intelligence');
   const [selectedMonth, setSelectedMonth] = useState(new Date().toISOString().slice(0, 7)); // YYYY-MM
   const months = [
@@ -102,18 +103,7 @@ const AdminOffice: React.FC<{
   };
 
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
-  const [stats, setStats] = useState({
-    totalUsers: 0,
-    activeAdmins: 0,
-    totalRevenue: 0,
-    totalProfit: 0,
-    totalCost: 0,
-    totalTax: 0,
-    totalInvoiceExpenses: 0,
-    expenseBreakdown: [] as { type: string, amount: number }[],
-    pendingAmount: 0,
-    dbSize: '0 KB',
-  });
+  const [profiles, setProfiles] = useState<Profile[]>([]);
   const [allInvoices, setAllInvoices] = useState<Invoice[]>(propInvoices || []);
   const activeMonths = useMemo(() => {
     const monthsSet = new Set<string>();
@@ -121,7 +111,7 @@ const AdminOffice: React.FC<{
     return Array.from(monthsSet).sort((a, b) => b.localeCompare(a));
   }, [allInvoices]);
   const [allProducts, setAllProducts] = useState<Product[]>(propProducts || []);
-  const [allTransactions, setAllTransactions] = useState<StockTransaction[]>([]);
+  const [allTransactions, setAllTransactions] = useState<StockTransaction[]>(propTransactions || []);
   const [loading, setLoading] = useState(!propInvoices);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [aiSummary, setAiSummary] = useState<string | null>(null);
@@ -135,87 +125,41 @@ const AdminOffice: React.FC<{
   useEffect(() => {
     if (propInvoices) setAllInvoices(propInvoices);
     if (propProducts) setAllProducts(propProducts);
-  }, [propInvoices, propProducts]);
+    if (propTransactions) setAllTransactions(propTransactions);
+  }, [propInvoices, propProducts, propTransactions]);
 
+  // Clear AI summary when month changes
   useEffect(() => {
-    fetchAdminData();
-  }, [selectedMonth, propInvoices, propProducts]);
+    setAiSummary(null);
+  }, [selectedMonth]);
 
-  const fetchAdminData = async () => {
-    // If props are empty, we fetch from DB to ensure we have data
-    const shouldFetchInvoices = !propInvoices || propInvoices.length === 0;
-    const shouldFetchProducts = !propProducts || propProducts.length === 0;
+  const fetchAdminData = async (forceRefresh = false) => {
+    const shouldFetchInvoices = forceRefresh || propInvoices === undefined;
+    const shouldFetchProducts = forceRefresh || propProducts === undefined;
+    const shouldFetchTransactions = forceRefresh || propTransactions === undefined;
+    const shouldFetchProfiles = forceRefresh || profiles.length === 0;
+
+    if (!shouldFetchInvoices && !shouldFetchProducts && !shouldFetchTransactions && !shouldFetchProfiles) {
+      setLoading(false);
+      return;
+    }
 
     if (shouldFetchInvoices || shouldFetchProducts) {
       setLoading(true);
     }
 
     try {
-      const [profiles, invoices, products, transactions] = await Promise.all([
-        db.getAllProfiles(),
+      const [fetchedProfiles, invoices, products, transactions] = await Promise.all([
+        shouldFetchProfiles ? db.getAllProfiles() : Promise.resolve(profiles),
         shouldFetchInvoices ? db.getInvoices() : Promise.resolve(propInvoices!),
         shouldFetchProducts ? db.getProducts() : Promise.resolve(propProducts!),
-        db.getStockTransactions()
+        shouldFetchTransactions ? db.getStockTransactions() : Promise.resolve(propTransactions!)
       ]);
 
+      setProfiles(fetchedProfiles);
       setAllInvoices(invoices);
       setAllProducts(products);
       setAllTransactions(transactions);
-      
-      // Reset AI summary when month changes
-      setAiSummary(null);
-
-      const monthlyInvoices = invoices.filter(inv => 
-        inv.date.startsWith(selectedMonth) && inv.status !== 'Returned'
-      );
-      
-      const rev = monthlyInvoices.reduce((sum, inv) => sum + ((inv.subtotal || 0) - (inv.discountTotal || 0) + (inv.taxTotal || 0)), 0);
-      const tax = monthlyInvoices.reduce((sum, inv) => sum + (inv.taxTotal || 0), 0);
-      const invoiceExpenses = monthlyInvoices.reduce((sum, inv) => sum + (inv.expenseAmount || 0), 0);
-      
-      const expenseMap: Record<string, number> = {};
-      monthlyInvoices.forEach(inv => {
-        if (inv.expenseAmount && inv.expenseAmount > 0) {
-          const type = inv.expenseType || 'General Expense';
-          expenseMap[type] = (expenseMap[type] || 0) + inv.expenseAmount;
-        }
-      });
-      
-      const breakdown = Object.entries(expenseMap).map(([type, amount]) => ({ type, amount }));
-
-      const pending = monthlyInvoices.reduce((sum, inv) => {
-        const netTotal = (inv.subtotal || 0) - (inv.discountTotal || 0) + (inv.taxTotal || 0);
-        const rawPaid = Number(inv.paidAmount) || 0;
-        const paid = (inv.paymentMethod || 'Cash') === 'Cash'
-          ? netTotal
-          : (inv.status === 'Pending' && netTotal > 0 && rawPaid >= netTotal ? 0 : Math.min(rawPaid, netTotal));
-        return sum + Math.max(0, netTotal - paid);
-      }, 0);
-      
-      let cost = 0;
-      monthlyInvoices.forEach(inv => {
-        inv.items.forEach(item => {
-          const product = products.find(p => p.id === item.productId);
-          const purchasePrice = product?.purchasePrice || 0;
-          cost += purchasePrice * (item.quantity || 0);
-        });
-      });
-
-      const profit = (rev - tax) - cost - invoiceExpenses;
-
-      setStats({
-        totalUsers: profiles.length,
-        activeAdmins: profiles.filter(p => p.role === 'Admin').length,
-        totalRevenue: rev,
-        totalProfit: profit,
-        totalCost: cost,
-        totalTax: tax,
-        totalInvoiceExpenses: invoiceExpenses,
-        expenseBreakdown: breakdown,
-        pendingAmount: pending,
-        dbSize: `${(profiles.length * 0.2 + invoices.length * 0.8 + products.length * 0.4).toFixed(1)} KB`,
-      });
-      
     } catch (e) {
       console.error("Admin stats fetch failed", e);
     } finally {
@@ -223,38 +167,94 @@ const AdminOffice: React.FC<{
     }
   };
 
+  useEffect(() => {
+    fetchAdminData(false);
+  }, []);
+
+  const productMap = useMemo(() => {
+    const map = new Map<string, Product>();
+    for (const p of allProducts) map.set(p.id, p);
+    return map;
+  }, [allProducts]);
+
+  const stats = useMemo(() => {
+    const monthlyInvoices = allInvoices.filter(inv =>
+      inv.date && inv.date.startsWith(selectedMonth) && inv.status !== 'Returned'
+    );
+
+    let rev = 0;
+    let tax = 0;
+    let invoiceExpenses = 0;
+    let pending = 0;
+    let cost = 0;
+    const expenseMap: Record<string, number> = {};
+
+    for (const inv of monthlyInvoices) {
+      const netTotal = (inv.subtotal || 0) - (inv.discountTotal || 0) + (inv.taxTotal || 0);
+      rev += netTotal;
+      tax += inv.taxTotal || 0;
+      if (inv.expenseAmount && inv.expenseAmount > 0) {
+        invoiceExpenses += inv.expenseAmount;
+        const type = inv.expenseType || 'General Expense';
+        expenseMap[type] = (expenseMap[type] || 0) + inv.expenseAmount;
+      }
+
+      const rawPaid = Number(inv.paidAmount) || 0;
+      const paid = (inv.paymentMethod || 'Cash') === 'Cash'
+        ? netTotal
+        : (inv.status === 'Pending' && netTotal > 0 && rawPaid >= netTotal ? 0 : Math.min(rawPaid, netTotal));
+      pending += Math.max(0, netTotal - paid);
+
+      for (const item of inv.items || []) {
+        const purchasePrice = productMap.get(item.productId)?.purchasePrice || 0;
+        cost += purchasePrice * (item.quantity || 0);
+      }
+    }
+
+    const breakdown = Object.entries(expenseMap).map(([type, amount]) => ({ type, amount }));
+    const profit = (rev - tax) - cost - invoiceExpenses;
+
+    return {
+      totalUsers: profiles.length,
+      activeAdmins: profiles.filter(p => p.role === 'Admin').length,
+      totalRevenue: rev,
+      totalProfit: profit,
+      totalCost: cost,
+      totalTax: tax,
+      totalInvoiceExpenses: invoiceExpenses,
+      expenseBreakdown: breakdown,
+      pendingAmount: pending,
+      dbSize: `${(profiles.length * 0.2 + allInvoices.length * 0.8 + allProducts.length * 0.4).toFixed(1)} KB`,
+    };
+  }, [allInvoices, allProducts, productMap, profiles, selectedMonth]);
+
   // Process data for charts
   const chartData = useMemo(() => {
     const dailyData: Record<string, { date: string, day: string, revenue: number, debit: number, profit: number, invoices: Invoice[] }> = {};
-    const monthlyInvoices = allInvoices.filter(inv => inv.date.startsWith(selectedMonth) && inv.status !== 'Returned');
+    const monthlyInvoices = allInvoices.filter(inv => inv.date && inv.date.startsWith(selectedMonth) && inv.status !== 'Returned');
     
     monthlyInvoices.forEach(inv => {
       const date = inv.date;
       const day = inv.date.split('-')[2];
       if (!dailyData[date]) dailyData[date] = { date, day, revenue: 0, debit: 0, profit: 0, invoices: [] };
-      dailyData[date].revenue += (inv.subtotal - (inv.discountTotal || 0) + (inv.taxTotal || 0));
-      dailyData[date].invoices.push(inv);
+      const invRevenue = (inv.subtotal - (inv.discountTotal || 0) + (inv.taxTotal || 0));
+      dailyData[date].revenue += invRevenue;
       
       let invCost = 0;
-      inv.items.forEach(item => { 
-        const product = allProducts.find(p => p.id === item.productId);
-        const purchasePrice = product?.purchasePrice || 0;
-        invCost += purchasePrice * (item.quantity || 0); 
-      });
-      const invRevenue = (inv.subtotal - (inv.discountTotal || 0) + (inv.taxTotal || 0));
+      for (const item of inv.items || []) {
+        const purchasePrice = productMap.get(item.productId)?.purchasePrice || 0;
+        invCost += purchasePrice * (item.quantity || 0);
+      }
       const invProfit = (invRevenue - inv.taxTotal) - invCost - (inv.expenseAmount || 0);
       const invDebit = invCost + inv.taxTotal + (inv.expenseAmount || 0);
       
-      if (!dailyData[date]) dailyData[date] = { date, day, revenue: 0, debit: 0, profit: 0, invoices: [] };
-      dailyData[date].revenue = (dailyData[date].revenue || 0); // Already added above
-      dailyData[date].invoices[dailyData[date].invoices.length - 1] = { ...inv, profit: invProfit };
-      
+      dailyData[date].invoices.push({ ...inv, profit: invProfit });
       dailyData[date].debit += invDebit;
       dailyData[date].profit += invProfit;
     });
 
     return Object.values(dailyData).sort((a, b) => a.date.localeCompare(b.date));
-  }, [allInvoices, selectedMonth, allProducts]);
+  }, [allInvoices, selectedMonth, productMap]);
 
   const categoryData = useMemo(() => {
     const cats: Record<string, number> = {};
@@ -726,7 +726,7 @@ const AdminOffice: React.FC<{
           <>
             {activeTab === 'users' && (
               <UserManagement 
-                onUpdate={fetchAdminData} 
+                onUpdate={() => fetchAdminData(true)} 
                 onBackToDashboard={() => setActiveTab('intelligence')} 
               />
             )}
@@ -735,7 +735,9 @@ const AdminOffice: React.FC<{
                 invoices={allInvoices} 
                 clients={propClients} 
                 products={allProducts} 
-                onRefresh={fetchAdminData} 
+                transactions={allTransactions}
+                profiles={profiles}
+                onRefresh={() => fetchAdminData(true)} 
                 userId={userId}
                 role={role}
               />

@@ -14,17 +14,21 @@ import * as XLSX from 'xlsx';
 
 interface InventoryProps {
   products: Product[];
+  transactions?: StockTransaction[];
   onUpdate: () => void;
   role: UserRole;
   userId?: string;
   userEmail?: string;
 }
 
-const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, userId, userEmail }) => {
+const Inventory: React.FC<InventoryProps> = ({ products = [], transactions: propTransactions, onUpdate, role, userId, userEmail }) => {
   const [viewMode, setViewMode] = useState<'inventory' | 'history'>('inventory');
   const [searchTerm, setSearchTerm] = useState('');
   const [historySearch, setHistorySearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All Categories');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [showAllProducts, setShowAllProducts] = useState(false);
+  const PRODUCTS_PAGE_SIZE = 50;
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
   const [isReturnModalOpen, setIsReturnModalOpen] = useState(false);
@@ -247,13 +251,35 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
     setHistoryMonth(`${y}-${m.toString().padStart(2, '0')}`);
   };
 
-  const [allTransactions, setAllTransactions] = useState<StockTransaction[]>([]);
+  const [allTransactions, setAllTransactions] = useState<StockTransaction[]>(propTransactions || []);
+
+  useEffect(() => {
+    if (propTransactions !== undefined) {
+      setAllTransactions(propTransactions);
+    }
+  }, [propTransactions]);
+
   const activeMonths = useMemo(() => {
     const monthsSet = new Set<string>();
     allTransactions.forEach(tx => monthsSet.add(tx.date.slice(0, 7)));
     return Array.from(monthsSet).sort((a, b) => b.localeCompare(a));
   }, [allTransactions]);
-  const [monthlyFlow, setMonthlyFlow] = useState({ in: 0, out: 0 });
+
+  const monthlyFlow = useMemo(() => {
+    return allTransactions.reduce((acc, tx) => {
+      if (tx.date && tx.date.startsWith(historyMonth)) {
+        if (role === 'Admin' || tx.createdBy === userId) {
+          if (tx.type === 'IN') acc.in += tx.quantity;
+          if (tx.type === 'OUT') acc.out += tx.quantity;
+          if (tx.type === 'RETURN') {
+            acc.out += tx.quantity;
+            acc.in -= tx.quantity;
+          }
+        }
+      }
+      return acc;
+    }, { in: 0, out: 0 });
+  }, [allTransactions, historyMonth, role, userId]);
 
   const safeProducts = useMemo(() => Array.isArray(products) ? products : [], [products]);
 
@@ -266,25 +292,6 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
     try {
       const txs = await db.getStockTransactions(role === 'Admin' ? undefined : userId);
       setAllTransactions(txs);
-      
-      const flow = txs.reduce((acc, tx) => {
-        if (tx.date.startsWith(historyMonth)) {
-          // Counter Logic: 
-          // For Admin, show global flow totals
-          // For Staff, show personal flow totals
-          if (role === 'Admin' || tx.createdBy === userId) {
-            if (tx.type === 'IN') acc.in += tx.quantity;
-            if (tx.type === 'OUT') acc.out += tx.quantity;
-            if (tx.type === 'RETURN') {
-              acc.out += tx.quantity;
-              acc.in -= tx.quantity;
-            }
-          }
-        }
-        return acc;
-      }, { in: 0, out: 0 });
-      
-      setMonthlyFlow(flow);
     } catch (err) {
       console.error("Failed to fetch transactions", err);
     }
@@ -326,8 +333,19 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
   }, [filteredProducts]);
 
   useEffect(() => {
-    fetchTransactions();
-  }, [products, historyMonth, viewMode]);
+    setCurrentPage(1);
+  }, [searchTerm, selectedCategory]);
+
+  const totalProductPages = Math.max(1, Math.ceil(filteredProducts.length / PRODUCTS_PAGE_SIZE));
+  const displayedProducts = showAllProducts
+    ? filteredProducts
+    : filteredProducts.slice((currentPage - 1) * PRODUCTS_PAGE_SIZE, currentPage * PRODUCTS_PAGE_SIZE);
+
+  useEffect(() => {
+    if (propTransactions === undefined) {
+      fetchTransactions();
+    }
+  }, [propTransactions, role, userId]);
 
   const adminProducts = useMemo(() => {
     // Filter to show ONLY products created by Admin/Authorized Catalog
@@ -445,6 +463,7 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
 
   const handleReturn = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (role?.toLowerCase() !== 'admin') return;
     if (!editingProduct || returnQty <= 0) return;
     
     if (returnQty > editingProduct.stock) {
@@ -525,7 +544,9 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
 
     try {
       await db.deleteStockTransaction(txToDelete.id);
-      await fetchTransactions();
+      setAllTransactions(prev => prev.filter(tx => tx.id !== txToDelete.id));
+      if (propTransactions === undefined) await fetchTransactions();
+      onUpdate();
     } catch (err: any) {
       console.error("Ledger Deletion Error:", err);
       alert("Failed to delete ledger entry: " + err.message);
@@ -541,11 +562,14 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
 
     try {
       const txsToDelete = filteredTransactions.map(tx => tx.id).filter(Boolean) as string[];
+      const deleteSet = new Set(txsToDelete);
       // Delete in batches or one by one
       for (const id of txsToDelete) {
         await db.deleteStockTransaction(id);
       }
-      await fetchTransactions();
+      setAllTransactions(prev => prev.filter(tx => !tx.id || !deleteSet.has(tx.id)));
+      if (propTransactions === undefined) await fetchTransactions();
+      onUpdate();
     } catch (err: any) {
       console.error("Clear Ledger Error:", err);
       alert("Failed to clear ledger: " + err.message);
@@ -900,7 +924,7 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {filteredProducts.length > 0 ? filteredProducts.map((product) => {
+                {displayedProducts.length > 0 ? displayedProducts.map((product) => {
                   const status = getStockStatus(product.stock || 0, product.minStock || 0);
                   const isDeleting = deletingId === product.id;
                   const isAdminProduct = (product.createdByName && product.createdByName.toLowerCase() === ADMIN_EMAIL.toLowerCase()) || 
@@ -975,19 +999,21 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
                                    <div className={`h-full rounded-full ${product.stock <= product.minStock ? 'bg-amber-500' : 'bg-green-500'}`} style={{ width: `${Math.min(((product.stock || 0) / Math.max(product.minStock * 2, 1)) * 100, 100)}%` }} />
                                 </div>
                               </div>
-                              <button 
-                                onClick={() => { setEditingProduct(product); setIsReturnModalOpen(true); }} 
-                                disabled={!canManageStock}
-                                className={`flex items-center gap-1 px-2 py-1.5 rounded-lg transition-all shadow-sm ${
-                                  canManageStock 
-                                  ? 'bg-amber-50 border-amber-100 text-amber-600 hover:bg-amber-100' 
-                                  : 'bg-gray-50 border-gray-100 text-gray-300 cursor-not-allowed'
-                                }`}
-                                title={canManageStock ? "Stock Return" : "Read-only Asset"}
-                              >
-                                <RefreshCw size={11} />
-                                <span className="text-[8px] font-black uppercase tracking-widest whitespace-nowrap">Return</span>
-                              </button>
+                              {role?.toLowerCase() === 'admin' && (
+                                <button 
+                                  onClick={() => { setEditingProduct(product); setIsReturnModalOpen(true); }} 
+                                  disabled={!canManageStock}
+                                  className={`flex items-center gap-1 px-2 py-1.5 rounded-lg transition-all shadow-sm ${
+                                    canManageStock 
+                                    ? 'bg-amber-50 border-amber-100 text-amber-600 hover:bg-amber-100' 
+                                    : 'bg-gray-50 border-gray-100 text-gray-300 cursor-not-allowed'
+                                  }`}
+                                  title={canManageStock ? "Stock Return" : "Read-only Asset"}
+                                >
+                                  <RefreshCw size={11} />
+                                  <span className="text-[8px] font-black uppercase tracking-widest whitespace-nowrap">Return</span>
+                                </button>
+                              )}
 
 
                             </div>
@@ -1056,6 +1082,40 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
               </tbody>
             </table>
           </div>
+          {filteredProducts.length > PRODUCTS_PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 bg-gray-50 border-t border-gray-100">
+              <p className="text-[11px] font-black text-gray-500 uppercase tracking-widest">
+                Showing {showAllProducts ? filteredProducts.length : `${(currentPage - 1) * PRODUCTS_PAGE_SIZE + 1}–${Math.min(currentPage * PRODUCTS_PAGE_SIZE, filteredProducts.length)}`} of {filteredProducts.length} Products
+              </p>
+              <div className="flex items-center gap-2">
+                {!showAllProducts && (
+                  <>
+                    <button
+                      onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                      disabled={currentPage === 1}
+                      className="px-4 py-2 bg-white border border-gray-200 hover:bg-gray-100 disabled:opacity-40 rounded-xl text-[10px] font-black uppercase tracking-widest"
+                    >
+                      Prev
+                    </button>
+                    <span className="px-3 text-xs font-black text-gray-700">{currentPage} / {totalProductPages}</span>
+                    <button
+                      onClick={() => setCurrentPage(p => Math.min(totalProductPages, p + 1))}
+                      disabled={currentPage === totalProductPages}
+                      className="px-4 py-2 bg-white border border-gray-200 hover:bg-gray-100 disabled:opacity-40 rounded-xl text-[10px] font-black uppercase tracking-widest"
+                    >
+                      Next
+                    </button>
+                  </>
+                )}
+                <button
+                  onClick={() => setShowAllProducts(prev => !prev)}
+                  className="px-4 py-2 bg-black text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-gray-800"
+                >
+                  {showAllProducts ? 'Paginate (50)' : 'Show All'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-6 animate-in fade-in duration-300 print:p-0 print:bg-white print:space-y-0">
@@ -1611,7 +1671,7 @@ const Inventory: React.FC<InventoryProps> = ({ products = [], onUpdate, role, us
       )}
 
       {/* Return Modal */}
-      {isReturnModalOpen && editingProduct && (
+      {role?.toLowerCase() === 'admin' && isReturnModalOpen && editingProduct && (
         <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/95 backdrop-blur-xl p-4">
           <div className="bg-white w-full max-w-lg rounded-[3rem] shadow-2xl overflow-hidden border border-gray-100">
              <div className="p-10 border-b flex justify-between items-center bg-amber-50/50">

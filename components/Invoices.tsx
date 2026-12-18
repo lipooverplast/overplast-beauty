@@ -152,6 +152,9 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<'All' | 'Cash' | 'Credit'>('All');
   const [viewingEditTime, setViewingEditTime] = useState<string | undefined>(undefined);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [showAllInvoices, setShowAllInvoices] = useState(false);
+  const INVOICES_PAGE_SIZE = 50;
 
   const exportToExcel = () => {
     const dataToExport = filteredInvoices.map(inv => {
@@ -294,6 +297,15 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
       return matchesClient || matchesInvoice;
     });
   }, [invoices, searchQuery, paymentFilter]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, paymentFilter]);
+
+  const totalInvoicePages = Math.max(1, Math.ceil(filteredInvoices.length / INVOICES_PAGE_SIZE));
+  const displayedInvoices = showAllInvoices
+    ? filteredInvoices
+    : filteredInvoices.slice((currentPage - 1) * INVOICES_PAGE_SIZE, currentPage * INVOICES_PAGE_SIZE);
 
   const clientPurchaseHistory = React.useMemo(() => {
     const history: Record<string, string[]> = {};
@@ -1025,7 +1037,7 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {filteredInvoices.map(inv => {
+              {displayedInvoices.map(inv => {
                 const isDeleting = deletingId === inv.id;
                 const pMethod = inv.status === 'Paid' ? 'Cash' : (inv.paymentMethod || 'Cash');
                 const { paid, balance } = getInvoicePaymentSummary(inv);
@@ -1133,6 +1145,40 @@ const Invoices: React.FC<InvoicesProps> = ({ invoices, products, clients, onUpda
             </tbody>
           </table>
         </div>
+        {filteredInvoices.length > INVOICES_PAGE_SIZE && (
+          <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 bg-gray-50 border-t border-gray-100">
+            <p className="text-[11px] font-black text-gray-500 uppercase tracking-widest">
+              Showing {showAllInvoices ? filteredInvoices.length : `${(currentPage - 1) * INVOICES_PAGE_SIZE + 1}–${Math.min(currentPage * INVOICES_PAGE_SIZE, filteredInvoices.length)}`} of {filteredInvoices.length} Statements
+            </p>
+            <div className="flex items-center gap-2">
+              {!showAllInvoices && (
+                <>
+                  <button
+                    onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                    disabled={currentPage === 1}
+                    className="px-4 py-2 bg-white border border-gray-200 hover:bg-gray-100 disabled:opacity-40 rounded-xl text-[10px] font-black uppercase tracking-widest"
+                  >
+                    Prev
+                  </button>
+                  <span className="px-3 text-xs font-black text-gray-700">{currentPage} / {totalInvoicePages}</span>
+                  <button
+                    onClick={() => setCurrentPage(p => Math.min(totalInvoicePages, p + 1))}
+                    disabled={currentPage === totalInvoicePages}
+                    className="px-4 py-2 bg-white border border-gray-200 hover:bg-gray-100 disabled:opacity-40 rounded-xl text-[10px] font-black uppercase tracking-widest"
+                  >
+                    Next
+                  </button>
+                </>
+              )}
+              <button
+                onClick={() => setShowAllInvoices(prev => !prev)}
+                className="px-4 py-2 bg-black text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-gray-800"
+              >
+                {showAllInvoices ? 'Paginate (50)' : 'Show All'}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Custom Deletion Confirmation Modal */}
